@@ -37,15 +37,39 @@ const EMPTY = 2;
 
 const WORK_EXHAUSTED = Symbol('work-exhausted');
 
-// ---- budgets (work units = one line analysis) ----
+// ---- budgets (work units = one line analysis; every analyzeLine and
+// countPlacements call charges one unit, wherever it runs, so the budget
+// tracks the real cost including marginals) ----
 const PROBE = true;
 const PROBE_MAX_PASSES = 4;
 const PROBE_MAX_LINE_UNKNOWNS = 32;
 const ENUM_CAP = 96;
 const COUNT_CAP = 1000000;
 const DFS_DEPTH_MAX = 2000;
-const PER_PUZZLE_WORK = 5000000;
-const GLOBAL_WORK = 40000000;
+const PER_PUZZLE_WORK = 70000;
+const GLOBAL_WORK = 450000;
+// Work a single ranked child subtree may consume before it is abandoned
+// for the next sibling placement.
+const CHILD_BUDGET = 20000;
+// How many placements to rank by propagation yield at shallow depths.
+const RANK_AT_DEPTH_0 = 48;
+const RANK_AT_DEPTH_1 = 24;
+
+let WORK_USED = 0;
+let WORK_PUZZLE_START = 0;
+let WORK_CHILD_LIMIT = Infinity;
+
+const CHILD_EXHAUSTED = Symbol('child-exhausted');
+
+function chargeWork(): void {
+  WORK_USED++;
+  if (WORK_USED > GLOBAL_WORK || WORK_USED - WORK_PUZZLE_START > PER_PUZZLE_WORK) {
+    throw WORK_EXHAUSTED;
+  }
+  if (WORK_USED > WORK_CHILD_LIMIT) {
+    throw CHILD_EXHAUSTED;
+  }
+}
 
 // ---- line-analysis scratch, reused across calls (sequential use only) ----
 const MAXN = 128;
@@ -70,6 +94,7 @@ const forceBuf = new Int8Array(MAXN);
 // Fills feasA/feasB and the earliest/latest start of every block.
 // Returns false when no placement of the line respects the known cells.
 function analyzeLine(vals: Int8Array, clue: number[], n: number): boolean {
+  chargeWork();
   const k = clue.length;
   const W = n + 1;
   for (let i = 0; i < n; i++) {
@@ -180,6 +205,7 @@ function lineForces(vals: Int8Array, clue: number[], n: number): number {
 // Number of placements of the analysed line (capped at COUNT_CAP).
 // Fills cntA/cntB, the counting versions of feasA/feasB.
 function countPlacements(vals: Int8Array, clue: number[], n: number): number {
+  chargeWork();
   const k = clue.length;
   const W = n + 1;
   cntA[0] = 1;
@@ -287,25 +313,14 @@ class PuzzleSolver {
   h: number;
   rowClues: number[][];
   colClues: number[][];
-  work: { used: number; limit: number };
-  workStart: number;
   inQueue: Uint8Array;
 
-  constructor(p: { w: number; h: number; rows: number[][]; cols: number[][] }, work: { used: number; limit: number }) {
+  constructor(p: { w: number; h: number; rows: number[][]; cols: number[][] }) {
     this.w = p.w;
     this.h = p.h;
     this.rowClues = p.rows;
     this.colClues = p.cols;
-    this.work = work;
-    this.workStart = work.used;
     this.inQueue = new Uint8Array(p.w + p.h);
-  }
-
-  chargeWork(): void {
-    this.work.used++;
-    if (this.work.used > this.work.limit || this.work.used - this.workStart > PER_PUZZLE_WORK) {
-      throw WORK_EXHAUSTED;
-    }
   }
 
   gatherLine(state: State, lineId: number): number[] {
@@ -349,7 +364,6 @@ class PuzzleSolver {
   solveLineInto(state: State, lineId: number, queue: number[], inQueue: Uint8Array): boolean {
     const clue = this.gatherLine(state, lineId);
     const n = this.lineLen(lineId);
-    this.chargeWork();
     if (!analyzeLine(lineVals, clue, n)) return false;
     const forced = lineForces(lineVals, clue, n);
     if (forced < 0) return false;
@@ -546,10 +560,9 @@ class PuzzleSolver {
       const x = lineId - this.h;
       for (let y = 0; y < this.h; y++) vals[y] = state.grid[y * this.w + x];
     }
-    this.chargeWork();
     if (!analyzeLine(vals, clue, n)) return null;
     const total = countPlacements(vals, clue, n);
-    const cap = depth === 0 ? 1024 : depth === 1 ? 512 : 128;
+    const cap = depth === 0 ? 256 : depth === 1 ? 128 : 32;
     let placements: Int8Array[];
     if (total <= ENUM_CAP) {
       placements = this.generatePlacements(vals, clue, n, null, cap);
@@ -560,6 +573,47 @@ class PuzzleSolver {
       placements = this.generatePlacements(vals, clue, n, scores, cap);
     }
     if (placements.length === 0) return null;
+    // Shallow depths: rank placements by propagation yield before
+    // committing to a subtree. A placement that belongs to a solution
+    // lets propagation determine far more cells than a wrong one, so the
+    // survivors are tried in order of fewest unknowns left, each with its
+    // own work budget so one bad subtree cannot eat the puzzle's budget.
+    const rankCount = depth === 0 ? RANK_AT_DEPTH_0 : depth === 1 ? RANK_AT_DEPTH_1 : 0;
+    if (rankCount > 0 && placements.length > 1) {
+      const limit = Math.min(rankCount, placements.length);
+      const ranked: State[] = [];
+      for (let i = 0; i < limit; i++) {
+        const next = state.clone();
+        const q: number[] = [];
+        if (!this.applyPlacement(next, lineId, placements[i]!, q)) continue;
+        if (!this.propagate(next, q)) continue;
+        if (next.unknown === 0) return next;
+        ranked.push(next);
+      }
+      ranked.sort((a, b) => a.unknown - b.unknown);
+      for (const child of ranked) {
+        const savedLimit = WORK_CHILD_LIMIT;
+        WORK_CHILD_LIMIT = Math.min(savedLimit, WORK_USED + CHILD_BUDGET);
+        try {
+          const found = this.dfs(child, depth + 1);
+          if (found) return found;
+        } catch (e) {
+          if (e !== CHILD_EXHAUSTED) throw e;
+        } finally {
+          WORK_CHILD_LIMIT = savedLimit;
+        }
+      }
+      for (let i = limit; i < placements.length; i++) {
+        const next = state.clone();
+        const q: number[] = [];
+        if (!this.applyPlacement(next, lineId, placements[i]!, q)) continue;
+        if (!this.propagate(next, q)) continue;
+        if (next.unknown === 0) return next;
+        const found = this.dfs(next, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
     for (const pl of placements) {
       const next = state.clone();
       const q: number[] = [];
@@ -662,14 +716,14 @@ function renderGrid(grid: Int8Array, w: number, h: number): string {
 function main(): void {
   const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const work = { used: 0, limit: GLOBAL_WORK };
   const ids = readdirSync(INPUT).sort();
   for (const id of ids) {
     let grid: Int8Array;
     try {
       const p = parsePuzzle(readFileSync(join(INPUT, id, 'puzzle.txt'), 'utf8'));
-      const solver = new PuzzleSolver(p, work);
-      const searchAllowed = work.used < GLOBAL_WORK;
+      WORK_PUZZLE_START = WORK_USED;
+      const solver = new PuzzleSolver(p);
+      const searchAllowed = WORK_USED < GLOBAL_WORK;
       const r = solver.solve(searchAllowed);
       grid = r.grid;
     } catch {
